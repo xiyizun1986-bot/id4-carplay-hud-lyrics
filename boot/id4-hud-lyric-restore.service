@@ -1,0 +1,6 @@
+[Unit]
+Description=Restore stock ID.4 HUD after overlay failure
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /data/local/hud/lyric-autostart/boot.sh --restore

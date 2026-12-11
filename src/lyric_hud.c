@@ -1,0 +1,562 @@
+// lyric_hud: render the car's current CarPlay lyric line into HUDR rectangles.
+//
+// Runs entirely on the head unit: loopback HTTP GET -> glyph atlas raster ->
+// /dev/shm/hud_rect.bin. No SSH, no Python, no system font dependency.
+//
+// Usage:
+//   lyric_hud --render "TEXT" OUT.bin SEQ      one-shot render (verification)
+//   lyric_hud                                  daemon loop
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define CANVAS_W 1120
+#define CANVAS_H 780
+#define REGION_X 142
+#define REGION_Y 650
+#define REGION_W 886
+#define REGION_H 90
+#define MAX_RECTS 4096
+
+#define POLL_INTERVAL 0.8
+#define STALE_AFTER 2.0
+#define PAUSE_AFTER 2.0
+#define JUMP_BACK_MS 1500
+
+#define ATLAS_PATH "/data/local/hud/lyric/hud_glyphs.hlat"
+#define FRAME_PATH "/dev/shm/hud_rect.bin"
+#define FRAME_TMP "/dev/shm/hud_rect.tmp"
+#define LOCK_PATH "/data/local/hud/lyric/lyric_hud.lock"
+
+#define HOST_V6 "::1"
+#define HOST_PORT 49533
+#define REQUEST_PATH "/smartphoneintegration/playbackItems/"
+
+static volatile sig_atomic_t g_run = 1;
+
+struct glyph_atlas {
+    int cell_w, cell_h;
+    uint32_t count;
+    uint8_t *advance;
+    uint8_t *bits;   /* packed cells, top-down */
+    size_t bits_len;
+};
+
+struct rect {
+    int32_t x, y, w, h;
+    uint8_t r, g, b, a;
+};
+
+static struct glyph_atlas g_atlas;
+static uint8_t g_cov[REGION_H * REGION_W];
+static struct rect g_rects[MAX_RECTS];
+
+/* ---------- text ranges, must match lyric_atlas.swift ---------- */
+struct urange { uint32_t lo, hi; };
+static const struct urange k_ranges[] = {
+    {0x20, 0x7e}, {0xa0, 0xff}, {0x2000, 0x206f},
+    {0x3000, 0x303f}, {0xff00, 0xffef}, {0x4e00, 0x9fff}
+};
+#define N_RANGES ((int)(sizeof(k_ranges) / sizeof(k_ranges[0])))
+
+static int glyph_index(uint32_t cp) {
+    uint32_t base = 0;
+    for (int i = 0; i < N_RANGES; i++) {
+        if (cp >= k_ranges[i].lo && cp <= k_ranges[i].hi)
+            return (int)(base + (cp - k_ranges[i].lo));
+        base += k_ranges[i].hi - k_ranges[i].lo + 1;
+    }
+    return -1;
+}
+
+static void logmsg(const char *fmt, ...) {
+    char stamp[32];
+    time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    strftime(stamp, sizeof(stamp), "%H:%M:%S", &tm);
+    printf("%s ", stamp);
+    va_list ap;
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    putchar('\n');
+    fflush(stdout);
+}
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* ---------- atlas ---------- */
+static int atlas_load(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) { logmsg("atlas open failed: %s", strerror(errno)); return -1; }
+    unsigned char hdr[24];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || memcmp(hdr, "HLAT", 4)) {
+        logmsg("atlas header invalid");
+        fclose(fp);
+        return -1;
+    }
+    uint32_t fields[4];
+    memcpy(fields, hdr + 4, sizeof(fields));
+    g_atlas.cell_w = (int)fields[1];
+    g_atlas.cell_h = (int)fields[2];
+    g_atlas.count = fields[3];
+    if (g_atlas.cell_w <= 0 || g_atlas.cell_h <= 0 || g_atlas.cell_w % 8) {
+        logmsg("atlas cell size invalid");
+        fclose(fp);
+        return -1;
+    }
+    fseek(fp, 0, SEEK_END);
+    long size = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (size <= (long)(sizeof(hdr) + g_atlas.count)) {
+        logmsg("atlas truncated");
+        fclose(fp);
+        return -1;
+    }
+    uint8_t *raw = malloc((size_t)size);
+    if (!raw) { fclose(fp); return -1; }
+    fseek(fp, 0, SEEK_SET);
+    if (fread(raw, 1, (size_t)size, fp) != (size_t)size) {
+        logmsg("atlas read failed");
+        free(raw);
+        fclose(fp);
+        return -1;
+    }
+    fclose(fp);
+    g_atlas.advance = raw + sizeof(hdr);
+    g_atlas.bits = g_atlas.advance + g_atlas.count;
+    g_atlas.bits_len = (size_t)size - sizeof(hdr) - g_atlas.count;
+    logmsg("atlas loaded glyphs=%u cell=%dx%d", g_atlas.count, g_atlas.cell_w, g_atlas.cell_h);
+    return 0;
+}
+
+static const uint8_t *glyph_bitmap(int index) {
+    if (index < 0 || (uint32_t)index >= g_atlas.count) return NULL;
+    size_t stride = (size_t)g_atlas.cell_h * (g_atlas.cell_w / 8);
+    size_t offset = (size_t)index * stride;
+    if (offset + stride > g_atlas.bits_len) return NULL;
+    return g_atlas.bits + offset;
+}
+
+static int glyph_alpha(const uint8_t *cell, int x, int y) {
+    const uint8_t *row = cell + (size_t)y * (g_atlas.cell_w / 8);
+    return (row[x >> 3] >> (x & 7)) & 1;
+}
+
+/* ---------- layout ---------- */
+static int utf8_next(const char *s, size_t len, size_t *pos, uint32_t *cp) {
+    if (*pos >= len) return 0;
+    unsigned char c = (unsigned char)s[*pos];
+    size_t need;
+    uint32_t value;
+    if (c < 0x80) { *cp = c; *pos += 1; return 1; }
+    else if ((c & 0xe0) == 0xc0) { need = 1; value = c & 0x1f; }
+    else if ((c & 0xf0) == 0xe0) { need = 2; value = c & 0x0f; }
+    else if ((c & 0xf8) == 0xf0) { need = 3; value = c & 0x07; }
+    else { *cp = 0xfffd; *pos += 1; return 1; }
+    if (*pos + need >= len + 1) { *cp = 0xfffd; *pos += 1; return 1; }
+    for (size_t i = 1; i <= need; i++) {
+        unsigned char cc = (unsigned char)s[*pos + i];
+        if ((cc & 0xc0) != 0x80) { *cp = 0xfffd; *pos += 1; return 1; }
+        value = (value << 6) | (cc & 0x3f);
+    }
+    *pos += need + 1;
+    *cp = value;
+    return 1;
+}
+
+/* Compose the upright line, centered both axes. */
+static void compose(const char *text, size_t len) {
+    memset(g_cov, 0, sizeof(g_cov));
+    if (!text || len == 0) return;
+
+    uint32_t cps[512];
+    int n = 0;
+    size_t pos = 0;
+    while (pos < len && n < 512) {
+        uint32_t cp;
+        if (!utf8_next(text, len, &pos, &cp)) break;
+        cps[n++] = cp;
+    }
+    if (n == 0) return;
+
+    int total = 0;
+    for (int i = 0; i < n; i++) {
+        int index = glyph_index(cps[i]);
+        total += (index >= 0) ? g_atlas.advance[index] : g_atlas.advance[glyph_index(' ')] ;
+    }
+    /* Truncate overlong lines with an ellipsis, keep inside the region. */
+    int limit = REGION_W - 24;
+    if (total > limit) {
+        int ellipsis = g_atlas.advance[glyph_index(0x2026)];
+        int keep = 0, width = 0;
+        while (keep < n && width + (int)g_atlas.advance[glyph_index(cps[keep])] + ellipsis <= limit) {
+            width += g_atlas.advance[glyph_index(cps[keep])];
+            keep++;
+        }
+        cps[keep] = 0x2026;
+        n = keep + 1;
+        total = width + ellipsis;
+    }
+
+    int x0 = (REGION_W - total) / 2;
+    if (x0 < 0) x0 = 0;
+    int y0 = (REGION_H - g_atlas.cell_h) / 2;
+    int pen = x0;
+    for (int i = 0; i < n; i++) {
+        int index = glyph_index(cps[i]);
+        if (index < 0) index = glyph_index('?');
+        const uint8_t *cell = glyph_bitmap(index);
+        int advance = g_atlas.advance[index];
+        if (cell) {
+            for (int y = 0; y < g_atlas.cell_h; y++) {
+                int ty = y0 + y;
+                if (ty < 0 || ty >= REGION_H) continue;
+                for (int x = 0; x < g_atlas.cell_w; x++) {
+                    int tx = pen + x;
+                    if (tx < 0 || tx >= REGION_W) continue;
+                    if (glyph_alpha(cell, x, y)) g_cov[ty * REGION_W + tx] = 1;
+                }
+            }
+        }
+        pen += advance;
+    }
+}
+
+/* ---------- output ---------- */
+static int build_frame(uint32_t seq, const char *text, size_t len, int *out_count) {
+    compose(text, len);
+    int count = 0;
+    g_rects[count].x = REGION_X;
+    g_rects[count].y = REGION_Y;
+    g_rects[count].w = REGION_W;
+    g_rects[count].h = REGION_H;
+    g_rects[count].r = 0; g_rects[count].g = 0; g_rects[count].b = 0; g_rects[count].a = 255;
+    count++;
+
+    const int stride = 2;
+    for (int y = 0; y < REGION_H; y += stride) {
+        int src = REGION_H - 1 - y; /* optical path needs a vertical mirror */
+        if (src < 0 || src >= REGION_H) continue;
+        int x = 0;
+        while (x < REGION_W) {
+            if (!g_cov[src * REGION_W + x]) { x += stride; continue; }
+            int start = x;
+            x += stride;
+            while (x < REGION_W && g_cov[src * REGION_W + x]) x += stride;
+            if (count >= MAX_RECTS) break;
+            struct rect *r = &g_rects[count++];
+            r->x = REGION_X + start;
+            r->y = REGION_Y + y;
+            r->w = x - start;
+            r->h = stride;
+            r->r = r->g = r->b = 255;
+            r->a = 255;
+        }
+        if (count >= MAX_RECTS) break;
+    }
+    if (count >= MAX_RECTS) {
+        logmsg("glyph runs exceeded limit, blanking lyric area");
+        count = 1;
+    }
+    *out_count = count;
+    (void)seq;
+    return 0;
+}
+
+static int write_frame_file(const char *path, uint32_t seq, int count) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) { logmsg("frame open failed: %s", strerror(errno)); return -1; }
+    fwrite("HUDR", 1, 4, fp);
+    uint32_t head[2] = {seq, (uint32_t)count};
+    fwrite(head, sizeof(head), 1, fp);
+    for (int i = 0; i < count; i++) {
+        int32_t geom[4] = {g_rects[i].x, g_rects[i].y, g_rects[i].w, g_rects[i].h};
+        uint8_t rgba[4] = {g_rects[i].r, g_rects[i].g, g_rects[i].b, g_rects[i].a};
+        fwrite(geom, sizeof(geom), 1, fp);
+        fwrite(rgba, sizeof(rgba), 1, fp);
+    }
+    int ok = fflush(fp);
+    fclose(fp);
+    if (ok != 0) { logmsg("frame flush failed"); return -1; }
+    return 0;
+}
+
+/* Publish atomically for the running AR process. */
+static int publish_frame(uint32_t seq, int count) {
+    if (write_frame_file(FRAME_TMP, seq, count) != 0) return -1;
+    if (rename(FRAME_TMP, FRAME_PATH) != 0) {
+        logmsg("frame rename failed: %s", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+/* ---------- HTTP ---------- */
+static int http_get(char *out, size_t cap, size_t *out_len) {
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv = {2, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_in6 addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin6_family = AF_INET6;
+    addr.sin6_port = htons(HOST_PORT);
+    if (inet_pton(AF_INET6, HOST_V6, &addr.sin6_addr) != 1) { close(fd); return -1; }
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+
+    char request[256];
+    int req_len = snprintf(request, sizeof(request),
+        "GET %s HTTP/1.0\r\nHost: [%s]:%d\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        REQUEST_PATH, HOST_V6, HOST_PORT);
+    if (send(fd, request, (size_t)req_len, 0) != req_len) { close(fd); return -1; }
+
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t got = recv(fd, out + used, cap - 1 - used, 0);
+        if (got <= 0) break;
+        used += (size_t)got;
+    }
+    close(fd);
+    out[used] = '\0';
+    *out_len = used;
+    return 0;
+}
+
+/* ---------- tiny JSON field extraction ---------- */
+static int json_unescape(const char *src, size_t len, char *dst, size_t cap) {
+    size_t o = 0;
+    for (size_t i = 0; i < len && o + 1 < cap; i++) {
+        if (src[i] != '\\') { dst[o++] = src[i]; continue; }
+        if (++i >= len) break;
+        switch (src[i]) {
+            case 'n': dst[o++] = '\n'; break;
+            case 't': dst[o++] = '\t'; break;
+            case 'r': dst[o++] = '\r'; break;
+            case 'b': dst[o++] = '\b'; break;
+            case 'f': dst[o++] = '\f'; break;
+            case 'u': {
+                if (i + 4 >= len) { i = len; break; }
+                char hex[5] = {src[i + 1], src[i + 2], src[i + 3], src[i + 4], 0};
+                unsigned cp = (unsigned)strtoul(hex, NULL, 16);
+                i += 4;
+                if (cp < 0x80) dst[o++] = (char)cp;
+                else if (cp < 0x800) {
+                    dst[o++] = (char)(0xc0 | (cp >> 6));
+                    dst[o++] = (char)(0x80 | (cp & 0x3f));
+                } else {
+                    dst[o++] = (char)(0xe0 | (cp >> 12));
+                    dst[o++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+                    dst[o++] = (char)(0x80 | (cp & 0x3f));
+                }
+                break;
+            }
+            default: dst[o++] = src[i]; break;
+        }
+    }
+    dst[o] = '\0';
+    return (int)o;
+}
+
+static int json_string(const char *body, const char *key, char *dst, size_t cap) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(body, pattern);
+    if (!p) return 0;
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (*p != '"') return 0;
+    p++;
+    const char *end = p;
+    while (*end && *end != '"') {
+        if (*end == '\\' && end[1]) end++;
+        end++;
+    }
+    json_unescape(p, (size_t)(end - p), dst, cap);
+    return 1;
+}
+
+static int json_number(const char *body, const char *key, double *value) {
+    char pattern[64];
+    snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const char *p = strstr(body, pattern);
+    if (!p) return 0;
+    p = strchr(p + strlen(pattern), ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ') p++;
+    if (!(*p == '-' || (*p >= '0' && *p <= '9'))) return 0;
+    *value = strtod(p, NULL);
+    return 1;
+}
+
+/* ---------- frame emission ---------- */
+static uint32_t g_seq;
+static char g_last_sent[512];
+
+static int emit(const char *text, size_t len) {
+    int count = 0;
+    g_seq++;
+    build_frame(g_seq, text, len, &count);
+    if (publish_frame(g_seq, count) != 0) return -1;
+    if (len > 0) snprintf(g_last_sent, sizeof(g_last_sent), "%.*s", (int)len, text);
+    else g_last_sent[0] = '\0';
+    logmsg("HUD seq=%u rects=%d lyric=\"%.*s\"", g_seq, count, (int)(len > 60 ? 60 : len), text);
+    return 0;
+}
+
+static int clear_if_shown(const char *reason) {
+    if (!g_last_sent[0]) return 0;
+    logmsg("clear (%s)", reason);
+    return emit("", 0);
+}
+
+/* ---------- daemon ---------- */
+static void on_signal(int sig) { (void)sig; g_run = 0; }
+
+static int run_daemon(void) {
+    int lock_fd = open(LOCK_PATH, O_CREAT | O_RDWR, 0644);
+    if (lock_fd >= 0) {
+        if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+            logmsg("another instance holds the lock, exiting");
+            close(lock_fd);
+            return 0;
+        }
+        char pid[16];
+        int len = snprintf(pid, sizeof(pid), "%d\n", (int)getpid());
+        if (ftruncate(lock_fd, 0) == 0) { lseek(lock_fd, 0, SEEK_SET); write(lock_fd, pid, (size_t)len); }
+    }
+
+    signal(SIGTERM, on_signal);
+    signal(SIGINT, on_signal);
+
+    static char body[262144];
+    char title[512];
+    char item[128];
+    double position = 0;
+    int have_position = 0;
+    double last_position = 0;
+    int have_last_position = 0;
+    char last_item[128] = {0};
+    double still_since = 0;
+    int paused = 0;
+    double last_ok = now_sec();
+
+    g_seq = (uint32_t)((time(NULL) % 100000) + 5000);
+    logmsg("lyric_hud_start pid=%d poll=%.1fs stale=%.1fs pause=%.1fs",
+           (int)getpid(), POLL_INTERVAL, STALE_AFTER, PAUSE_AFTER);
+
+    while (g_run) {
+        double cycle = now_sec();
+        size_t len = 0;
+        if (http_get(body, sizeof(body), &len) != 0 || len == 0) {
+            logmsg("poll failed: %s", strerror(errno));
+            if (now_sec() - last_ok > STALE_AFTER) clear_if_shown("poll failure");
+        } else {
+            const char *json = strstr(body, "\r\n\r\n");
+            json = json ? json + 4 : body;
+            double now = now_sec();
+            int got_title = json_string(json, "title", title, sizeof(title));
+            int got_item = json_string(json, "id", item, sizeof(item));
+            have_position = json_number(json, "currentPlayPosition", &position);
+
+            if (!got_title) {
+                clear_if_shown("no playback item");
+                have_last_position = 0;
+                last_item[0] = '\0';
+                still_since = 0;
+                paused = 0;
+            } else {
+                int item_changed = last_item[0] && got_item && strcmp(item, last_item) != 0;
+                int jumped_back = have_position && have_last_position &&
+                                  position < last_position - JUMP_BACK_MS;
+                if (item_changed || jumped_back) {
+                    logmsg("reset id=%s position=%.0f", got_item ? item : "?", position);
+                    paused = 0;
+                    still_since = now;
+                    clear_if_shown("item change");
+                }
+                if (got_item) snprintf(last_item, sizeof(last_item), "%s", item);
+
+                if (have_position) {
+                    if (have_last_position && !item_changed && !jumped_back) {
+                        if (position == last_position) {
+                            if (still_since == 0) still_since = now;
+                            if (!paused && now - still_since >= PAUSE_AFTER) {
+                                paused = 1;
+                                logmsg("pause detected position=%.0f", position);
+                            }
+                        } else {
+                            if (paused) logmsg("playback resumed position=%.0f", position);
+                            paused = 0;
+                            still_since = now;
+                        }
+                    } else {
+                        paused = 0;
+                        still_since = now;
+                    }
+                    last_position = position;
+                    have_last_position = 1;
+                }
+
+                if (paused) {
+                    clear_if_shown("paused");
+                } else if (title[0] == '\0') {
+                    clear_if_shown("empty title");
+                } else if (strcmp(title, g_last_sent) != 0) {
+                    emit(title, strlen(title));
+                }
+            }
+            last_ok = now;
+        }
+        double delay = POLL_INTERVAL - (now_sec() - cycle);
+        if (delay > 0) {
+            struct timespec ts;
+            ts.tv_sec = (time_t)delay;
+            ts.tv_nsec = (long)((delay - (double)ts.tv_sec) * 1e9);
+            nanosleep(&ts, NULL);
+        }
+    }
+    clear_if_shown("shutdown");
+    logmsg("lyric_hud_stop");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    const char *atlas = getenv("LYRIC_ATLAS");
+    if (!atlas) atlas = ATLAS_PATH;
+    if (atlas_load(atlas) != 0) return 3;
+
+    if (argc >= 5 && strcmp(argv[1], "--render") == 0) {
+        uint32_t seq = (uint32_t)strtoul(argv[4], NULL, 10);
+        int count = 0;
+        build_frame(seq, argv[2], strlen(argv[2]), &count);
+        if (write_frame_file(argv[3], seq, count) != 0) return 4;
+        printf("text=%s seq=%u rects=%d\n", argv[2], seq, count);
+        return 0;
+    }
+    return run_daemon();
+}

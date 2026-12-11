@@ -1,0 +1,17 @@
+[Unit]
+Description=ID.4 local CarPlay lyrics for HUD
+After=arcreator.service
+BindsTo=arcreator.service
+OnFailure=id4-hud-lyric-restore.service
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/data/local/hud/lyric/lyric_hud
+Restart=always
+RestartSec=3
+TimeoutStopSec=6
+Nice=5
+NoNewPrivileges=yes
+StandardOutput=null
